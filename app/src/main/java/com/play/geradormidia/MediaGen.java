@@ -126,61 +126,82 @@ public final class MediaGen {
     public static File createVideo(File out, String prompt, String style, long seed) throws Exception {
         final int W = 640, H = 640, FPS = 24, FRAMES = 72;
         MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, W, H);
-        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar);
         format.setInteger(MediaFormat.KEY_BIT_RATE, 2500000);
         format.setInteger(MediaFormat.KEY_FRAME_RATE, FPS);
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
 
         MediaCodec encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-        android.view.Surface inputSurface = encoder.createInputSurface();
         encoder.start();
+
+        int stride = W, sliceHeight = H;
+        try {
+            MediaFormat inFmt = encoder.getInputFormat();
+            if (inFmt.containsKey(MediaFormat.KEY_STRIDE)) stride = inFmt.getInteger(MediaFormat.KEY_STRIDE);
+            if (inFmt.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) sliceHeight = inFmt.getInteger(MediaFormat.KEY_SLICE_HEIGHT);
+        } catch (Exception ignored) {}
+        if (stride < W) stride = W;
+        if (sliceHeight < H) sliceHeight = H;
+        final int ySize = stride * sliceHeight;
+        final int frameBytes = ySize * 3 / 2;
 
         MediaMuxer muxer = new MediaMuxer(out.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
         boolean muxerStarted = false;
         int trackIndex = -1;
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        int[] pixels = new int[W * H];
 
         try {
             for (int frame = 0; frame < FRAMES; frame++) {
                 float t = frame / (float) FRAMES;
                 Bitmap bmp = drawScene(W, H, prompt, style, seed, t);
-                Canvas canvas = inputSurface.lockHardwareCanvas();
-                canvas.drawBitmap(bmp, 0, 0, null);
-                inputSurface.unlockCanvasAndPost(canvas);
-                inputSurface.setPresentationTime((long) (frame * (1_000_000_000L / FPS)));
-                inputSurface.commitFrame();
+                bmp.getPixels(pixels, 0, W, 0, 0, W, H);
                 bmp.recycle();
 
-                // drena o que ja saiu
+                int inputIndex = encoder.dequeueInputBuffer(10000);
+                if (inputIndex < 0) throw new Exception("O codificador de video nao liberou buffer");
+                ByteBuffer inBuf = encoder.getInputBuffer(inputIndex);
+                inBuf.clear();
+                fillYuv420(inBuf, pixels, W, H, stride, sliceHeight, ySize);
+                long ptsUs = (long) frame * 1000000L / FPS;
+                inBuf.position(0);
+                inBuf.limit(frameBytes);
+                encoder.queueInputBuffer(inputIndex, 0, frameBytes, ptsUs, 0);
+
                 int idx;
-                while ((idx = encoder.dequeueOutputBuffer(info, 10000)) != MediaCodec.INFO_TRY_AGAIN_LATER) {
+                while ((idx = encoder.dequeueOutputBuffer(info, 0)) != MediaCodec.INFO_TRY_AGAIN_LATER) {
                     if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         trackIndex = muxer.addTrack(encoder.getOutputFormat());
                         muxer.start(); muxerStarted = true;
                     } else if (idx >= 0) {
-                        ByteBuffer buf = encoder.getOutputBuffer(idx);
-                        if (buf != null && info.size > 0 && muxerStarted) {
-                            buf.position(info.offset); buf.limit(info.offset + info.size);
-                            muxer.writeSampleData(trackIndex, buf, info);
+                        ByteBuffer ob = encoder.getOutputBuffer(idx);
+                        if (ob != null && info.size > 0 && muxerStarted) {
+                            ob.position(info.offset); ob.limit(info.offset + info.size);
+                            muxer.writeSampleData(trackIndex, ob, info);
                         }
                         encoder.releaseOutputBuffer(idx, false);
                     }
                 }
             }
-            encoder.signalEndOfStream();
+
+            int eosIndex = encoder.dequeueInputBuffer(10000);
+            if (eosIndex >= 0) {
+                encoder.queueInputBuffer(eosIndex, 0, 0, (long) FRAMES * 1000000L / FPS,
+                    MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+            }
             boolean done = false;
             while (!done) {
                 int idx = encoder.dequeueOutputBuffer(info, 10000);
                 if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     if (!muxerStarted) { trackIndex = muxer.addTrack(encoder.getOutputFormat()); muxer.start(); muxerStarted = true; }
                 } else if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                    // continua ate o EOS chegar
+                    // continua esperando o fim
                 } else if (idx >= 0) {
-                    ByteBuffer buf = encoder.getOutputBuffer(idx);
-                    if (buf != null && info.size > 0 && muxerStarted) {
-                        buf.position(info.offset); buf.limit(info.offset + info.size);
-                        muxer.writeSampleData(trackIndex, buf, info);
+                    ByteBuffer ob = encoder.getOutputBuffer(idx);
+                    if (ob != null && info.size > 0 && muxerStarted) {
+                        ob.position(info.offset); ob.limit(info.offset + info.size);
+                        muxer.writeSampleData(trackIndex, ob, info);
                     }
                     encoder.releaseOutputBuffer(idx, false);
                     if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) done = true;
@@ -189,11 +210,38 @@ public final class MediaGen {
         } finally {
             try { encoder.stop(); } catch (Exception ignored) {}
             try { encoder.release(); } catch (Exception ignored) {}
-            try { inputSurface.release(); } catch (Exception ignored) {}
             try { if (muxerStarted) muxer.stop(); } catch (Exception ignored) {}
             try { muxer.release(); } catch (Exception ignored) {}
         }
         return out;
+    }
+
+    private static int clamp8(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
+
+    private static void fillYuv420(ByteBuffer out, int[] px, int w, int h, int stride, int sliceHeight, int ySize) {
+        for (int y = 0; y < h; y++) {
+            int rowOff = y * stride;
+            int srcOff = y * w;
+            for (int x = 0; x < w; x++) {
+                int rgb = px[srcOff + x];
+                int r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+                int yy = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+                out.put(rowOff + x, (byte) clamp8(yy));
+            }
+        }
+        int uOff = ySize;
+        int vOff = ySize + stride * (sliceHeight / 2);
+        int cw = stride / 2;
+        for (int cy = 0; cy < h / 2; cy++) {
+            for (int cx = 0; cx < w / 2; cx++) {
+                int rgb = px[(cy * 2) * w + cx * 2];
+                int r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+                int uu = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+                int vv = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+                out.put(uOff + cy * cw + cx, (byte) clamp8(uu));
+                out.put(vOff + cy * cw + cx, (byte) clamp8(vv));
+            }
+        }
     }
 
     // ---------------- CENA (imagem e quadros do video) ----------------
@@ -246,7 +294,7 @@ public final class MediaGen {
             int x = 0;
             while (x < w) {
                 int bw = w / 10 + br.nextInt(w / 14);
-                int bh = h * (0.25f + br.nextFloat() * 0.35f);
+                int bh = (int) (h * (0.25f + br.nextFloat() * 0.35f));
                 paint.setColor(Color.rgb(40 + br.nextInt(50), 44 + br.nextInt(50), 70 + br.nextInt(60)));
                 c.drawRect(x, h - bh, x + bw, h, paint);
                 paint.setColor(Color.rgb(255, 230, 150));
