@@ -29,9 +29,18 @@ jobs:
           gradle-version: "8.9"
       - name: Create wrapper if missing
         run: |
-          if [ ! -f gradlew ]; then gradle wrapper --gradle-version 8.9 --distribution-type bin; fi
+          if [ ! -f gradlew ]; then
+            mkdir -p /tmp/wrapgen && cd /tmp/wrapgen && gradle wrapper --gradle-version 8.9 --distribution-type bin
+            cp -r gradlew gradlew.bat gradle "$GITHUB_WORKSPACE"/
+          fi
       - name: Build debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+        run: |
+          for attempt in 1 2 3; do
+            if ./gradlew :app:assembleDebug --no-daemon --stacktrace; then break; fi
+            echo "Build falhou (tentativa $attempt); aguardando e tentando de novo..."
+            if [ "$attempt" = "3" ]; then exit 1; fi
+            sleep 20
+          done
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
