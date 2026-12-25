@@ -30,7 +30,7 @@ jobs:
       - name: Create wrapper if missing
         run: |
           if [ ! -f gradlew ]; then
-            mkdir -p /tmp/wrapgen && cd /tmp/wrapgen && gradle wrapper --gradle-version 8.9 --distribution-type bin
+            mkdir -p /tmp/wrapgen && cd /tmp/wrapgen && touch settings.gradle && gradle wrapper --gradle-version 8.9 --distribution-type bin
             cp -r gradlew gradlew.bat gradle "$GITHUB_WORKSPACE"/
           fi
       - name: Build debug APK
