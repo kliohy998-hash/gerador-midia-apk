@@ -198,10 +198,11 @@ public class MainActivity extends Activity {
         box.addView(previewIv, pp);
 
         aiCb = new CheckBox(this);
-        aiCb.setText("Usar imagem por IA (so para Imagem)");
+        aiCb.setText("Usar imagem por IA real na internet (so para Imagem)");
+        aiCb.setChecked(true);
         aiCb.setTextColor(Color.WHITE);
         box.addView(aiCb, matchWrapMargin(2));
-        box.addView(txt("IA opcional: um adulto cola a propria chave aqui dentro do app. Sem chave, a imagem e a cena local desenhada no aparelho. Nada de chave embutida.", 13, Color.rgb(190, 180, 230)), matchWrapMargin(6));
+        box.addView(txt("Padrao: IA real sem chave embutida (Pollinations), precisa de internet e o provedor pode falhar ou limitar. Se um adulto salvar a propria chave Gemini abaixo, o app usa a chave do adulto. Se a IA/internet falhar, gera imagem local rotulada como local - nunca finge IA.", 13, Color.rgb(190, 180, 230)), matchWrapMargin(6));
 
         modelEt = new EditText(this);
         modelEt.setHint("Modelo da IA (pode deixar vazio)");
@@ -236,7 +237,7 @@ public class MainActivity extends Activity {
         statusTv = txt("", 14, Color.rgb(255, 220, 130));
         box.addView(statusTv, matchWrapMargin(6));
 
-        box.addView(txt("Sem chave de IA, tudo e gerado no proprio aparelho: imagem vira PNG, musica vira WAV e video vira MP4 de verdade, nos arquivos do app.", 13, Color.rgb(170, 160, 210)), matchWrap());
+        box.addView(txt("Musica e video sao gerados no aparelho e rotulados como locais: musica WAV sintetizada (nao IA) e video MP4 sem som (nao IA). Imagem local, quando aparece, tambem e rotulada como local.", 13, Color.rgb(170, 160, 210)), matchWrap());
         return box;
     }
 
@@ -286,8 +287,8 @@ public class MainActivity extends Activity {
 
         genBtn.setEnabled(false);
         genBtn.setText("Gerando...");
-        setStatus("Gerando no aparelho...");
         final boolean useAi = aiCb.isChecked() && "imagem".equals(kind);
+        setStatus(useAi ? "Pedindo imagem por IA real na internet... pode demorar, nao feche o app." : "Gerando no aparelho...");
         final String apiKey = prefs.getString("ai_key", "");
         final String model = modelEt.getText().toString().trim();
 
@@ -304,26 +305,61 @@ public class MainActivity extends Activity {
                 c.createdAt = now;
                 c.likes = 0; c.liked = false; c.published = false; c.reported = false;
 
-                if (useAi) {
-                    if (apiKey == null || apiKey.trim().isEmpty()) {
-                        throw new Exception("Voce marcou IA, mas nao tem chave salva. Um adulto precisa salvar a chave neste aparelho primeiro (botao Salvar chave).");
+                String note = "";
+                if ("imagem".equals(kind) && useAi) {
+                    if (apiKey != null && !apiKey.trim().isEmpty()) {
+                        try {
+                            File f = MediaGen.createAiImage(store.dir(), prompt, style, apiKey.trim(), model);
+                            c.filename = f.getName();
+                            c.mime = f.getName().endsWith(".jpg") ? "image/jpeg" : "image/png";
+                            c.origin = "ia_gemini_adulto";
+                            note = "Imagem por IA com a chave do adulto salva neste aparelho.";
+                        } catch (Exception aiErr) {
+                            c.filename = "img_" + now + ".png";
+                            c.mime = "image/png";
+                            c.origin = "local_fallback";
+                            MediaGen.createImage(new File(store.dir(), c.filename), prompt, style, seed);
+                            String m = aiErr.getMessage() == null ? "erro" : aiErr.getMessage();
+                            if (m.length() > 160) m = m.substring(0, 160);
+                            note = "A IA com a chave falhou (" + m + ") - foi gerada imagem LOCAL rotulada como local, nao IA.";
+                        }
+                    } else {
+                        try {
+                            File f = MediaGen.createPollinationsImage(store.dir(), prompt, style, seed);
+                            c.filename = f.getName();
+                            c.mime = f.getName().endsWith(".png") ? "image/png" : (f.getName().endsWith(".webp") ? "image/webp" : "image/jpeg");
+                            c.origin = "ia_pollinations";
+                            note = "Imagem por IA real na internet (Pollinations, sem chave embutida).";
+                        } catch (Exception aiErr) {
+                            c.filename = "img_" + now + ".png";
+                            c.mime = "image/png";
+                            c.origin = "local_fallback";
+                            MediaGen.createImage(new File(store.dir(), c.filename), prompt, style, seed);
+                            String m = aiErr.getMessage() == null ? "erro" : aiErr.getMessage();
+                            if (m.length() > 160) m = m.substring(0, 160);
+                            note = "A IA na internet falhou (" + m + ") - foi gerada imagem LOCAL rotulada como local, nao IA. Confira a internet e tente de novo.";
+                        }
                     }
-                    File f = MediaGen.createAiImage(store.dir(), prompt, style, apiKey.trim(), model);
-                    c.filename = f.getName();
-                    c.mime = f.getName().endsWith(".jpg") ? "image/jpeg" : "image/png";
                 } else if ("imagem".equals(kind)) {
                     c.filename = "img_" + now + ".png";
                     c.mime = "image/png";
+                    c.origin = "local";
                     MediaGen.createImage(new File(store.dir(), c.filename), prompt, style, seed);
+                    note = "Imagem LOCAL desenhada por codigo no aparelho (PNG), nao IA - a opcao de IA estava desmarcada.";
                 } else if ("musica".equals(kind)) {
                     c.filename = "mus_" + now + ".wav";
                     c.mime = "audio/wav";
+                    c.origin = "musica_local";
                     MediaGen.createMusic(new File(store.dir(), c.filename), prompt, style, seed);
+                    note = "Musica LOCAL (WAV sintetizado no aparelho, nao IA).";
                 } else {
                     c.filename = "vid_" + now + ".mp4";
                     c.mime = "video/mp4";
+                    c.origin = "video_local";
                     MediaGen.createVideo(new File(store.dir(), c.filename), prompt, style, seed);
+                    note = "Video LOCAL (MP4 gerado no aparelho, sem som, nao IA).";
                 }
+                final String statusText = "Pronto! " + c.kindLabel() + " gerado e salvo em Minhas criacoes. " + note;
 
                 if (SafetyFilter.isBlocked(c.prompt, c.title, c.style)) {
                     new File(store.dir(), c.filename).delete();
@@ -337,7 +373,7 @@ public class MainActivity extends Activity {
                         Bitmap b = loadScaled(new File(store.dir(), c.filename), 900);
                         if (b != null) { previewIv.setImageBitmap(b); previewIv.setVisibility(View.VISIBLE); }
                     }
-                    setStatus("Pronto! " + c.kindLabel() + " gerado e salvo em Minhas criacoes.");
+                    setStatus(statusText);
                     refreshLists();
                     showPanel(1);
                 });
@@ -411,6 +447,7 @@ public class MainActivity extends Activity {
         TextView pr = txt(c.prompt, 13, Color.rgb(210, 200, 245));
         pr.setMaxLines(2);
         card.addView(pr, matchWrapMargin(6));
+        card.addView(txt(c.originLabel(), 13, Color.rgb(255, 220, 130)), matchWrapMargin(6));
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);

@@ -66,7 +66,8 @@ public class CreationStore {
                     Integer.toString(c.likes),
                     c.liked ? "1" : "0",
                     c.published ? "1" : "0",
-                    c.reported ? "1" : "0");
+                    c.reported ? "1" : "0",
+                    enc(c.origin));
                 w.write(line + "\n");
             }
             w.close();
@@ -89,6 +90,7 @@ public class CreationStore {
                 c.kind = dec(p[3]); c.style = dec(p[4]); c.filename = dec(p[5]); c.mime = dec(p[6]);
                 c.createdAt = parseLong(p[7]); c.likes = (int) parseLong(p[8]);
                 c.liked = "1".equals(p[9]); c.published = "1".equals(p[10]); c.reported = "1".equals(p[11]);
+                c.origin = p.length >= 13 ? dec(p[12]) : "";
                 items.add(c);
             }
             r.close();

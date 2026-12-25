@@ -1,6 +1,7 @@
 package com.play.geradormidia;
 
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
@@ -22,9 +23,12 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.URLEncoder;
 import java.net.URL;
 import java.nio.ByteBuffer;
 import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.Random;
 
 /**
@@ -373,6 +377,108 @@ public final class MediaGen {
     private static void canvas_save_rotate(Canvas c, float cx, float cy, float deg) {
         c.save();
         c.rotate(deg, cx, cy);
+    }
+
+
+    // ---------------- IMAGEM POR IA REAL (Pollinations, sem chave embutida) ----------------
+    // Endpoint publico text-to-image testado ao vivo da construcao em 25 dez 2026:
+    // GET https://image.pollinations.ai/prompt/{prompt}?width=1024&height=1024&seed={seed}&model=flux&nologo=true
+    // Respondeu HTTP 200 image/jpeg com imagem valida a partir de um prompt seguro.
+    // O endpoint novo gen.pollinations.ai exige chave (HTTP 401 sem chave) e NAO e usado aqui.
+    // Nenhuma chave, token ou conta vai embutido no APK ou na fonte. Sem chave o provedor limita
+    // (teste ao vivo: HTTP 402 FREE_LIMIT, 1 imagem a cada 45 segundos por rede; o app espera
+    // o tempo pedido e tenta 1 vez de novo). Ele pode falhar ou mudar; nesse caso quem chama
+    // mostra o erro e rotula qualquer fallback como local.
+    public static File createPollinationsImage(File dir, String prompt, String style, long seed) throws Exception {
+        String cleanPrompt = (prompt == null ? "" : prompt.trim());
+        String cleanStyle = (style == null ? "" : style.trim());
+        String fullPrompt = cleanPrompt + ", estilo " + cleanStyle
+            + ", imagem segura para criancas de 12 anos, sem violencia, sem conteudo adulto";
+        String encPrompt = URLEncoder.encode(fullPrompt, "UTF-8").replace("+", "%20");
+        int seedInt = (int) (seed & 0x7fffffffL);
+        if (seedInt == 0) seedInt = 42;
+        String urlStr = "https://image.pollinations.ai/prompt/" + encPrompt
+            + "?width=1024&height=1024&seed=" + seedInt + "&model=flux&nologo=true";
+        Exception lastErr = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(30000);
+            conn.setReadTimeout(120000);
+            conn.setRequestProperty("User-Agent", "GeradorMidia/1.1.0 Android");
+            conn.setRequestProperty("Accept", "image/jpeg,image/png,image/webp,*/*");
+            int code = conn.getResponseCode();
+            String ctype = conn.getContentType();
+            if (code >= 200 && code < 300) {
+                if (ctype != null && !ctype.toLowerCase(Locale.ROOT).contains("image/")) {
+                    throw new Exception("A IA nao retornou imagem (tipo " + ctype + ")");
+                }
+                byte[] bytes = readAllBytes(conn.getInputStream(), 20 * 1024 * 1024);
+                if (bytes.length < 4096) {
+                    throw new Exception("A IA retornou arquivo pequeno demais (" + bytes.length + " bytes, tipo " + ctype + ")");
+                }
+                String ext = "jpg";
+                if (bytes.length >= 8 && (bytes[0] & 0xFF) == 0x89 && bytes[1] == 0x50) ext = "png";
+                else if (bytes.length >= 3 && (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xD8) ext = "jpg";
+                else if (bytes.length >= 12 && bytes[8] == 0x57) ext = "webp";
+                else throw new Exception("A IA retornou algo que nao e imagem valida (tipo " + ctype + ", " + bytes.length + " bytes)");
+                BitmapFactory.Options bounds = new BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                    throw new Exception("A IA retornou imagem invalida para abrir (" + bytes.length + " bytes)");
+                }
+                File out = new File(dir, "ia_poll_" + System.currentTimeMillis() + "." + ext);
+                FileOutputStream fos = new FileOutputStream(out);
+                fos.write(bytes);
+                fos.close();
+                return out;
+            }
+            String errBody = "";
+            try { errBody = abbrev(readAll(conn.getErrorStream())); } catch (Exception ignored) {}
+            Exception thisErr = new Exception("A IA (Pollinations) respondeu erro " + code + " tipo " + ctype + ": " + errBody);
+            if ((code == 402 || code == 429) && attempt == 0) {
+                int waitSec = parseRetryAfter(errBody, conn.getHeaderField("Retry-After"));
+                if (waitSec >= 1 && waitSec <= 55) {
+                    lastErr = thisErr;
+                    try { Thread.sleep((waitSec + 2L) * 1000L); } catch (Exception ignored) {}
+                    continue;
+                }
+            }
+            throw thisErr;
+        }
+        if (lastErr != null) throw lastErr;
+        throw new Exception("A IA nao retornou imagem");
+    }
+
+    private static int parseRetryAfter(String body, String header) {
+        try {
+            if (header != null && !header.trim().isEmpty()) {
+                return Integer.parseInt(header.trim());
+            }
+        } catch (Exception ignored) {}
+        if (body != null) {
+            Matcher m = Pattern.compile("Retry after (\\d+)s").matcher(body);
+            if (m.find()) {
+                try { return Integer.parseInt(m.group(1)); } catch (Exception ignored) {}
+            }
+        }
+        return 47;
+    }
+
+    private static byte[] readAllBytes(InputStream is, int maxBytes) throws Exception {
+        if (is == null) return new byte[0];
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int total = 0;
+        int n;
+        while ((n = is.read(buf)) > 0) {
+            total += n;
+            if (total > maxBytes) throw new Exception("A IA retornou imagem grande demais");
+            baos.write(buf, 0, n);
+        }
+        is.close();
+        return baos.toByteArray();
     }
 
     // ---------------- IMAGEM POR IA (opcional, chave do adulto no aparelho) ----------------
